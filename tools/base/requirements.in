@@ -41,4 +41,4 @@ setuptools
 slack_sdk
 thrift
 verboselogs
-yarl>=1.17.2
+yarl>=1.24.2
