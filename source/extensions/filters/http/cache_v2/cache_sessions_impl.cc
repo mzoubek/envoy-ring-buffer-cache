@@ -305,6 +305,15 @@ void CacheSession::onTrailersInserted(Http::ResponseTrailerMapPtr trailers) {
   abortBodyOutOfRangeSubscribers();
 }
 
+void CacheSession::onInsertAbandoned() {
+  absl::MutexLock lock(mu_);
+  // The active consumers have already received a valid stream, but future
+  // lookups should not reuse this session as a cached response.
+  if (state_ == State::Exists) {
+    state_ = State::NotCacheable;
+  }
+}
+
 void CacheSession::sendTrailersTo(TrailerSubscriber& subscriber) {
   mu_.AssertHeld();
   ASSERT(entry_.response_trailers_ != nullptr);

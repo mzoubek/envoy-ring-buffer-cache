@@ -51,6 +51,7 @@ public:
                          bool end_stream) override;
   void onBodyInserted(AdjustedByteRange range, bool end_stream) override;
   void onTrailersInserted(Http::ResponseTrailerMapPtr trailers) override;
+  void onInsertAbandoned() override;
   void onInsertFailed(absl::Status status) override;
 
   void getLookupResult(ActiveLookupRequestPtr lookup,

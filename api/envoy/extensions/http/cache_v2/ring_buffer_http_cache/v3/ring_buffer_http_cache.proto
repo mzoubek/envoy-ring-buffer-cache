@@ -16,8 +16,9 @@ option (xds.annotations.v3.file_status).work_in_progress = true;
 // [#protodoc-title: RingBufferHttpCacheConfig]
 // [#extension: envoy.extensions.http.cache_v2.ring_buffer_http_cache]
 
-// Configuration for an in-memory cache implementation backed by a fixed-size
-// byte ring buffer. Cached objects larger than the ring are not stored.
+// Configuration for an in-memory cache implementation backed by per-response
+// byte ring buffers. Responses larger than a ring may stream through the
+// in-flight ring window, but are not retained as completed cache entries.
 message RingBufferHttpCacheConfig {
   // Capacity in bytes of each per-object ring buffer.
   uint64 ring_buffer_size_bytes = 1 [(validate.rules).uint64 = {gt: 0}];

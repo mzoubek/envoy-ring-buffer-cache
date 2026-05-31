@@ -42,7 +42,9 @@ public:
   explicit RingBufferHttpCacheReader(std::shared_ptr<RingBufferHttpCache::Entry> entry)
       : entry_(std::move(entry)) {}
   void getBody(Event::Dispatcher&, AdjustedByteRange range, GetBodyCallback&& callback) override {
-    callback(entry_->body(range), EndStream::More);
+    Buffer::InstancePtr body = entry_->body(range);
+    const EndStream end_stream = body == nullptr ? EndStream::Reset : EndStream::More;
+    callback(std::move(body), end_stream);
   }
 
 private:
@@ -55,39 +57,51 @@ private:
 class InsertContext {
 public:
   static void start(std::shared_ptr<RingBufferHttpCache::Entry> entry,
-                    std::shared_ptr<CacheProgressReceiver> progress_receiver, HttpSourcePtr source,
-                    RingBufferHttpCache& cache, Key key);
+                    std::shared_ptr<CacheProgressReceiver> progress_receiver,
+                    Event::Dispatcher& dispatcher, HttpSourcePtr source, RingBufferHttpCache& cache,
+                    Key key);
 
 private:
   InsertContext(std::shared_ptr<RingBufferHttpCache::Entry> entry,
-                std::shared_ptr<CacheProgressReceiver> progress_receiver, HttpSourcePtr source,
-                RingBufferHttpCache& cache, Key key);
+                std::shared_ptr<CacheProgressReceiver> progress_receiver,
+                Event::Dispatcher& dispatcher, HttpSourcePtr source, RingBufferHttpCache& cache,
+                Key key);
+  void getBody(uint64_t start_offset);
   void onBody(AdjustedByteRange range, Buffer::InstancePtr buffer, EndStream end_stream);
   void onTrailers(Http::ResponseTrailerMapPtr trailers, EndStream end_stream);
 
   std::shared_ptr<RingBufferHttpCache::Entry> entry_;
   std::shared_ptr<CacheProgressReceiver> progress_receiver_;
+  Event::Dispatcher& dispatcher_;
   HttpSourcePtr source_;
   RingBufferHttpCache& cache_;
   Key key_;
+  const uint64_t read_chunk_size_;
 };
 
 void InsertContext::start(std::shared_ptr<RingBufferHttpCache::Entry> entry,
                           std::shared_ptr<CacheProgressReceiver> progress_receiver,
-                          HttpSourcePtr source, RingBufferHttpCache& cache, Key key) {
-  auto ctx = new InsertContext(std::move(entry), std::move(progress_receiver), std::move(source),
-                               cache, std::move(key));
-  ctx->source_->getBody(AdjustedByteRange(0, InsertReadChunkSize), [ctx](Buffer::InstancePtr buffer,
-                                                                         EndStream end_stream) {
-    ctx->onBody(AdjustedByteRange(0, InsertReadChunkSize), std::move(buffer), end_stream);
-  });
+                          Event::Dispatcher& dispatcher, HttpSourcePtr source,
+                          RingBufferHttpCache& cache, Key key) {
+  auto ctx = new InsertContext(std::move(entry), std::move(progress_receiver), dispatcher,
+                               std::move(source), cache, std::move(key));
+  ctx->getBody(0);
 }
 
 InsertContext::InsertContext(std::shared_ptr<RingBufferHttpCache::Entry> entry,
                              std::shared_ptr<CacheProgressReceiver> progress_receiver,
-                             HttpSourcePtr source, RingBufferHttpCache& cache, Key key)
+                             Event::Dispatcher& dispatcher, HttpSourcePtr source,
+                             RingBufferHttpCache& cache, Key key)
     : entry_(std::move(entry)), progress_receiver_(std::move(progress_receiver)),
-      source_(std::move(source)), cache_(cache), key_(std::move(key)) {}
+      dispatcher_(dispatcher), source_(std::move(source)), cache_(cache), key_(std::move(key)),
+      read_chunk_size_(std::min<uint64_t>(InsertReadChunkSize, entry_->bodyCapacity())) {}
+
+void InsertContext::getBody(uint64_t start_offset) {
+  AdjustedByteRange range(start_offset, start_offset + read_chunk_size_);
+  source_->getBody(range, [this, range](Buffer::InstancePtr buffer, EndStream end_stream) {
+    onBody(range, std::move(buffer), end_stream);
+  });
+}
 
 void InsertContext::onBody(AdjustedByteRange range, Buffer::InstancePtr buffer,
                            EndStream end_stream) {
@@ -102,14 +116,7 @@ void InsertContext::onBody(AdjustedByteRange range, Buffer::InstancePtr buffer,
   if (buffer) {
     ASSERT(range.length() >= buffer->length());
     range = AdjustedByteRange(range.begin(), range.begin() + buffer->length());
-    // Our ring rejects an object larger than its capacity (full retention), so a
-    // failed append aborts the insert rather than serving bytes we didn't store.
-    if (!entry_->appendBody(*buffer)) {
-      progress_receiver_->onInsertFailed(
-          absl::ResourceExhaustedError("object exceeds ring buffer capacity"));
-      delete this;
-      return;
-    }
+    entry_->appendBody(*buffer);
   } else if (end_stream == EndStream::More) {
     // Neither a buffer nor End means the upstream wants to deliver trailers next.
     return source_->getTrailers([this](Http::ResponseTrailerMapPtr trailers, EndStream end_stream) {
@@ -120,14 +127,14 @@ void InsertContext::onBody(AdjustedByteRange range, Buffer::InstancePtr buffer,
   }
   progress_receiver_->onBodyInserted(std::move(range), end_stream == EndStream::End);
   if (end_stream != EndStream::End) {
-    AdjustedByteRange next_range(range.end(), range.end() + InsertReadChunkSize);
-    return source_->getBody(next_range,
-                            [this, next_range](Buffer::InstancePtr buffer, EndStream end_stream) {
-                              onBody(next_range, std::move(buffer), end_stream);
-                            });
+    return dispatcher_.post([this, next_offset = range.end()]() { getBody(next_offset); });
   }
-  // Body complete with no trailers: publish the finished object for future lookups.
-  cache_.commitEntry(key_, entry_);
+  // Body complete with no trailers: only fully retained objects are safe future hits.
+  if (entry_->overflowed()) {
+    progress_receiver_->onInsertAbandoned();
+  } else {
+    cache_.commitEntry(key_, entry_);
+  }
   delete this;
 }
 
@@ -137,7 +144,11 @@ void InsertContext::onTrailers(Http::ResponseTrailerMapPtr trailers, EndStream e
   } else {
     entry_->setTrailers(std::move(trailers));
     progress_receiver_->onTrailersInserted(entry_->copyTrailers());
-    cache_.commitEntry(key_, entry_);
+    if (entry_->overflowed()) {
+      progress_receiver_->onInsertAbandoned();
+    } else {
+      cache_.commitEntry(key_, entry_);
+    }
   }
   delete this;
 }
@@ -156,20 +167,28 @@ bool RingBuffer::contains(uint64_t start_offset, uint64_t length) const {
 }
 
 uint64_t RingBuffer::write(absl::string_view bytes) {
-  ASSERT(bytes.size() <= capacity());
   const uint64_t start_offset = next_write_offset_;
+  const uint64_t original_size = bytes.size();
   if (bytes.empty()) {
     return start_offset;
   }
 
-  const uint64_t physical_offset = start_offset % capacity();
+  // A single upstream chunk can be larger than the ring. Keep only the newest
+  // capacity() bytes while still advancing absolute offsets by the full chunk.
+  uint64_t stored_start_offset = start_offset;
+  if (bytes.size() > capacity()) {
+    bytes.remove_prefix(bytes.size() - capacity());
+    stored_start_offset = start_offset + original_size - bytes.size();
+  }
+
+  const uint64_t physical_offset = stored_start_offset % capacity();
   const uint64_t first_chunk_size = std::min<uint64_t>(bytes.size(), capacity() - physical_offset);
   memcpy(&data_[physical_offset], bytes.data(), first_chunk_size);
   if (first_chunk_size < bytes.size()) {
     memcpy(&data_[0], bytes.data() + first_chunk_size, bytes.size() - first_chunk_size);
   }
 
-  next_write_offset_ += bytes.size();
+  next_write_offset_ = start_offset + original_size;
   oldest_available_offset_ = next_write_offset_ > capacity() ? next_write_offset_ - capacity() : 0;
   return start_offset;
 }
@@ -210,19 +229,19 @@ ResponseMetadata RingBufferHttpCache::Entry::metadata() const {
   return metadata_;
 }
 
-bool RingBufferHttpCache::Entry::appendBody(Buffer::Instance& buffer) {
+void RingBufferHttpCache::Entry::appendBody(Buffer::Instance& buffer) {
   absl::WriterMutexLock lock(&mu_);
-  if (body_.nextWriteOffset() + buffer.length() > body_.capacity()) {
-    return false;
-  }
   // RingBuffer::write needs one contiguous view; Buffer::Instance is a chain of
   // slices, so linearize it. (Zero-copy alternative: iterate getRawSlices().)
   body_.write(buffer.toString());
-  return true;
+  overflowed_ = body_.nextWriteOffset() > body_.capacity();
 }
 
 Buffer::InstancePtr RingBufferHttpCache::Entry::body(AdjustedByteRange range) const {
   absl::ReaderMutexLock lock(&mu_);
+  if (!body_.contains(range.begin(), range.length())) {
+    return nullptr;
+  }
   auto out = std::make_unique<Buffer::OwnedImpl>();
   body_.read(range.begin(), range.length(), *out);
   return out;
@@ -231,6 +250,16 @@ Buffer::InstancePtr RingBufferHttpCache::Entry::body(AdjustedByteRange range) co
 uint64_t RingBufferHttpCache::Entry::bodySize() const {
   absl::ReaderMutexLock lock(&mu_);
   return body_.nextWriteOffset();
+}
+
+uint64_t RingBufferHttpCache::Entry::bodyCapacity() const {
+  absl::ReaderMutexLock lock(&mu_);
+  return body_.capacity();
+}
+
+bool RingBufferHttpCache::Entry::overflowed() const {
+  absl::ReaderMutexLock lock(&mu_);
+  return overflowed_;
 }
 
 void RingBufferHttpCache::Entry::setHeaders(Http::ResponseHeaderMapPtr response_headers,
@@ -281,8 +310,9 @@ void RingBufferHttpCache::lookup(LookupRequest&& request, LookupCallback&& callb
   callback(std::move(result));
 }
 
-void RingBufferHttpCache::insert(Event::Dispatcher&, Key key, Http::ResponseHeaderMapPtr headers,
-                                 ResponseMetadata metadata, HttpSourcePtr source,
+void RingBufferHttpCache::insert(Event::Dispatcher& dispatcher, Key key,
+                                 Http::ResponseHeaderMapPtr headers, ResponseMetadata metadata,
+                                 HttpSourcePtr source,
                                  std::shared_ptr<CacheProgressReceiver> progress) {
   auto entry = std::make_shared<Entry>(Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*headers),
                                        std::move(metadata), RingBuffer(ring_buffer_size_bytes_));
@@ -291,7 +321,8 @@ void RingBufferHttpCache::insert(Event::Dispatcher&, Key key, Http::ResponseHead
     // pump commits the entry to the map once the body (and trailers) complete.
     progress->onHeadersInserted(std::make_unique<RingBufferHttpCacheReader>(entry),
                                 std::move(headers), false);
-    InsertContext::start(entry, std::move(progress), std::move(source), *this, std::move(key));
+    InsertContext::start(entry, std::move(progress), dispatcher, std::move(source), *this,
+                         std::move(key));
   } else {
     // Header-only response: already complete, commit immediately.
     commitEntry(key, entry);

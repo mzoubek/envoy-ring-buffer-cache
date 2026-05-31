@@ -47,11 +47,16 @@ private:
   uint64_t next_write_offset_ = 0;
 };
 
+// RAM-only HttpCache backend that stores each response body in its own ring.
+// While an insert is in progress, the ring acts as a rolling replay window for
+// coalesced followers; after completion, only fully retained objects are indexed
+// for future cache hits.
 class RingBufferHttpCache : public HttpCache, public Logger::Loggable<Logger::Id::cache_filter> {
 public:
   // One cached object: live response headers/trailers + metadata, with the body
-  // bytes held in a per-object RingBuffer. Held via shared_ptr so a CacheReader
-  // handed to a follower keeps the object alive after it is evicted from the map.
+  // bytes held in a per-object RingBuffer. overflowed_ records that the ring has
+  // wrapped past offset 0, so the entry can stream in-flight but must not be
+  // committed as a complete future cache hit.
   class Entry {
   public:
     Entry(Http::ResponseHeaderMapPtr response_headers, ResponseMetadata metadata,
@@ -59,9 +64,11 @@ public:
     Http::ResponseHeaderMapPtr copyHeaders() const;
     void setHeaders(Http::ResponseHeaderMapPtr response_headers, ResponseMetadata metadata);
     ResponseMetadata metadata() const;
-    bool appendBody(Buffer::Instance& buffer);
+    void appendBody(Buffer::Instance& buffer);
     Buffer::InstancePtr body(AdjustedByteRange range) const;
     uint64_t bodySize() const;
+    uint64_t bodyCapacity() const;
+    bool overflowed() const;
     Http::ResponseTrailerMapPtr copyTrailers() const;
     void setEndStreamAfterBody(bool end_stream_after_body);
     void setTrailers(Http::ResponseTrailerMapPtr trailers);
@@ -70,6 +77,7 @@ public:
     Http::ResponseHeaderMapPtr response_headers_ ABSL_GUARDED_BY(mu_);
     ResponseMetadata metadata_ ABSL_GUARDED_BY(mu_);
     RingBuffer body_ ABSL_GUARDED_BY(mu_);
+    bool overflowed_ ABSL_GUARDED_BY(mu_) = false;
     bool end_stream_after_body_ ABSL_GUARDED_BY(mu_) = false;
     Http::ResponseTrailerMapPtr trailers_ ABSL_GUARDED_BY(mu_);
     mutable absl::Mutex mu_;
