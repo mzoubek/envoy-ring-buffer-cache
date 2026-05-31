@@ -145,6 +145,13 @@ envoy.extensions.http.cache_v2.file_system_http_cache:
   status: wip
   type_urls:
   - envoy.extensions.http.cache_v2.file_system_http_cache.v3.FileSystemHttpCacheV2Config
+envoy.extensions.http.cache_v2.ring_buffer_http_cache:
+  categories:
+  - envoy.http.cache_v2
+  security_posture: robust_to_untrusted_downstream_and_upstream
+  status: wip
+  type_urls:
+  - envoy.extensions.http.cache_v2.ring_buffer_http_cache.v3.RingBufferHttpCacheConfig
 envoy.extensions.http.cache_v2.simple:
   categories:
   - envoy.http.cache_v2

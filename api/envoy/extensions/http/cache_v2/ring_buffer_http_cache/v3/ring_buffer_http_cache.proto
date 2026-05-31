@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package envoy.extensions.http.cache_v2.ring_buffer_http_cache.v3;
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+import "xds/annotations/v3/status.proto";
+
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/http/cache_v2/ring_buffer_http_cache/v3;ring_buffer_http_cachev3";
+option java_multiple_files = true;
+option java_outer_classname = "RingBufferHttpCacheV2Proto";
+option java_package = "io.envoyproxy.envoy.extensions.http.cache_v2.ring_buffer_http_cache.v3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+option (xds.annotations.v3.file_status).work_in_progress = true;
+
+// [#protodoc-title: RingBufferHttpCacheConfig]
+// [#extension: envoy.extensions.http.cache_v2.ring_buffer_http_cache]
+
+// Configuration for an in-memory cache implementation backed by a fixed-size
+// byte ring buffer. Cached objects larger than the ring are not stored.
+message RingBufferHttpCacheConfig {
+  // Capacity in bytes of each per-object ring buffer.
+  uint64 ring_buffer_size_bytes = 1 [(validate.rules).uint64 = {gt: 0}];
+  // Total RAM budget for LRU eviction.
+  uint64 max_cache_size_bytes = 2 [(validate.rules).uint64 = {gt: 0}];
+}
