@@ -78,9 +78,9 @@ aio-run-runner==0.3.4 \
     #   envoy-github-abstract
     #   envoy-github-release
     #   envoy-gpg-sign
-aiodocker==0.25.0 \
-    --hash=sha256:0e11f39360cc69dd0a27621f15ffbf42010fb146628920e9aa8de449a9fcb0c5 \
-    --hash=sha256:e5145ba622a8eceee9263c277c6d4e7ff6be4632d11765c554c80756b2d58be8
+aiodocker==0.27.0 \
+    --hash=sha256:74586f4929aee4563ee7db50996a1a39ac35e06c80701daad31f94aadb6551c7 \
+    --hash=sha256:c55647bdcaf546dd4fc9b52794a9510575e126888dff478a9185f580a40dc45e
     # via
     #   -r requirements.in
     #   envoy-distribution-verify
